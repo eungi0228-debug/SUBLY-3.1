@@ -1,7 +1,9 @@
 """SUBLY SQLite persistence. Compatible with the initial classroom schema."""
 from __future__ import annotations
 
+import csv
 import sqlite3
+from datetime import date
 from pathlib import Path
 from typing import Iterable
 
@@ -51,6 +53,86 @@ def initialize_db() -> None:
             ON payments(payment_date, service_name, category, amount, description)
         """)
 
+        # 새 배포 환경에서만 발표용 예시를 한 번 채웁니다.
+        _restore_demo_data_once(conn)
+
+
+
+def _restore_demo_data_once(conn: sqlite3.Connection) -> None:
+    """Seed *illustrative* records once per fresh database.
+
+    Existing subscriptions/payments are never replaced or amended. Separate
+    app_settings markers prevent the demo from reappearing if a user deletes
+    everything intentionally; after Cloud loses the DB, markers disappear too
+    and examples are restored on the next startup.
+
+    This is a presentation fallback, NOT a backup of user-created records.
+    """
+    subscription_marker = "demo_subscriptions_initialized_v1"
+    payment_marker = "demo_payments_initialized_v1"
+
+    if conn.execute(
+        "SELECT 1 FROM app_settings WHERE setting_key=?", (subscription_marker,)
+    ).fetchone() is None:
+        count = conn.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0]
+        if count == 0:
+            # Apple Music and Laftel payment dates were not provided.
+            conn.executemany("""
+                INSERT INTO subscriptions
+                (service_name, category, amount, billing_cycle, next_payment_date, is_active)
+                VALUES (?, ?, ?, ?, ?, 1)
+            """, [
+                ("넷플릭스", "OTT", 17000, "월간", "2026-12-15"),
+                ("애플뮤직", "음악", 990, "월간", None),
+                ("라프텔", "OTT", 3500, "월간", None),
+            ])
+        conn.execute(
+            "INSERT INTO app_settings(setting_key, setting_value) VALUES (?, ?)",
+            (subscription_marker, "1"),
+        )
+
+    if conn.execute(
+        "SELECT 1 FROM app_settings WHERE setting_key=?", (payment_marker,)
+    ).fetchone() is None:
+        count = conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+        sample_file = Path(__file__).resolve().parent / "samples" / "sample_payments.csv"
+        if count == 0 and sample_file.is_file():
+            categories = {
+                "넷플릭스": "OTT", "유튜브 프리미엄": "OTT",
+                "iCloud+": "클라우드", "쿠팡 와우": "쇼핑",
+            }
+            with sample_file.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                demo_rows = []
+                for row in reader:
+                    payment_date = str(row.get("payment_date", "")).strip()
+                    # A payment scheduled after today is not a past payment.
+                    if not payment_date or payment_date > date.today().isoformat():
+                        continue
+                    name = str(row.get("service_name", "")).strip()
+                    try:
+                        amount = int(str(row.get("amount", "")).replace(",", ""))
+                    except ValueError:
+                        continue
+                    if not name or amount <= 0:
+                        continue
+                    demo_rows.append((
+                        payment_date, name, categories.get(name, "기타"), amount,
+                        str(row.get("description", "발표 예시 결제")).strip(),
+                        "demo",
+                    ))
+            conn.executemany("""
+                INSERT OR IGNORE INTO payments
+                (payment_date, service_name, category, amount, description, source)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, demo_rows)
+        # If the sample file was temporarily omitted, allow a later restart
+        # to load it; otherwise mark the dataset as initialized.
+        if sample_file.is_file() or count > 0:
+            conn.execute(
+                "INSERT INTO app_settings(setting_key, setting_value) VALUES (?, ?)",
+                (payment_marker, "1"),
+            )
 
 def list_subscriptions(active_only: bool = False) -> list[dict]:
     query = "SELECT * FROM subscriptions"
